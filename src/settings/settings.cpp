@@ -3,7 +3,10 @@
 #include "dbus/introspection.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <print>
+#include <sstream>
 
 namespace xdpn {
 
@@ -79,6 +82,71 @@ namespace xdpn {
       return std::nullopt;
     }
 
+    std::optional<std::array<double, 3>> themeAccent(std::string_view text) {
+      bool inColors = false;
+      while (!text.empty()) {
+        const auto end = text.find('\n');
+        std::string_view line = text.substr(0, end);
+        text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+          line.remove_prefix(1);
+        }
+        if (line.starts_with('[')) {
+          inColors = line.starts_with("[colors]");
+          continue;
+        }
+        if (!inColors || !line.starts_with("primary")) {
+          continue;
+        }
+        line.remove_prefix(7);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+          line.remove_prefix(1);
+        }
+        if (!line.starts_with('=')) {
+          continue;
+        }
+        const auto open = line.find("\"#");
+        if (open == std::string_view::npos) {
+          return std::nullopt;
+        }
+        const std::string_view hex = line.substr(open + 2);
+        const auto close = hex.find('"');
+        if (close != 6 && close != 8) {
+          return std::nullopt;
+        }
+        std::array<double, 3> rgb{};
+        for (std::size_t i = 0; i < 3; ++i) {
+          unsigned value = 0;
+          for (char c : hex.substr(i * 2, 2)) {
+            value *= 16;
+            if (c >= '0' && c <= '9') {
+              value += static_cast<unsigned>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+              value += static_cast<unsigned>(c - 'a' + 10);
+            } else if (c >= 'A' && c <= 'F') {
+              value += static_cast<unsigned>(c - 'A' + 10);
+            } else {
+              return std::nullopt;
+            }
+          }
+          rgb[i] = value / 255.0;
+        }
+        return rgb;
+      }
+      return std::nullopt;
+    }
+
+    std::string palettePath() {
+      const char* config = std::getenv("XDG_CONFIG_HOME");
+      std::string base;
+      if (config != nullptr && config[0] == '/') {
+        base = config;
+      } else if (const char* home = std::getenv("HOME"); home != nullptr) {
+        base = std::string(home) + "/.config";
+      }
+      return base + "/xdg-desktop-portal-noctalia/colors.toml";
+    }
+
   } // namespace settings
 
   Settings::Settings(GDBusConnection* connection) {
@@ -112,6 +180,22 @@ namespace xdpn {
       m_schemas.push_back(std::move(entry));
     }
 
+    reloadThemeAccent();
+    GFile* palette = g_file_new_for_path(settings::palettePath().c_str());
+    m_paletteMonitor = g_file_monitor_file(palette, G_FILE_MONITOR_WATCH_MOVES, nullptr, nullptr);
+    g_object_unref(palette);
+    if (m_paletteMonitor != nullptr) {
+      g_signal_connect(m_paletteMonitor, "changed",
+                       G_CALLBACK(+[](GFileMonitor* /*monitor*/, GFile* /*file*/, GFile* /*other*/,
+                                      GFileMonitorEvent event, gpointer data) {
+                         if (event != G_FILE_MONITOR_EVENT_CHANGED &&
+                             event != G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED) {
+                           static_cast<Settings*>(data)->reloadThemeAccent();
+                         }
+                       }),
+                       this);
+    }
+
     m_interface = std::make_unique<dbus::Interface>(
         connection, dbus::kPortalPath, introspection::kSettings,
         [this](const std::string& method, GVariant* parameters, GDBusMethodInvocation* invocation) {
@@ -123,6 +207,10 @@ namespace xdpn {
   }
 
   Settings::~Settings() {
+    if (m_paletteMonitor != nullptr) {
+      g_signal_handlers_disconnect_by_data(m_paletteMonitor, this);
+      g_object_unref(m_paletteMonitor);
+    }
     m_interface.reset();
     for (auto& entry : m_schemas) {
       g_signal_handler_disconnect(entry->settings, entry->changedHandler);
@@ -156,6 +244,9 @@ namespace xdpn {
       return g_variant_new_uint32(high ? 1 : 0);
     }
     if (key == "accent-color") {
+      if (m_themeAccent) {
+        return g_variant_new("(ddd)", (*m_themeAccent)[0], (*m_themeAccent)[1], (*m_themeAccent)[2]);
+      }
       const Schema* interface = find(kInterface);
       if (interface == nullptr || !g_settings_schema_has_key(interface->schema, "accent-color")) {
         return nullptr;
@@ -169,6 +260,26 @@ namespace xdpn {
       return g_variant_new("(ddd)", (*rgb)[0], (*rgb)[1], (*rgb)[2]);
     }
     return nullptr;
+  }
+
+  void Settings::reloadThemeAccent() {
+    std::ifstream file(settings::palettePath());
+    std::optional<std::array<double, 3>> accent;
+    if (file) {
+      std::stringstream text;
+      text << file.rdbuf();
+      accent = settings::themeAccent(text.str());
+    }
+    if (accent == m_themeAccent) {
+      return;
+    }
+    m_themeAccent = accent;
+    if (m_interface == nullptr) {
+      return;
+    }
+    if (GVariant* value = appearance("accent-color"); value != nullptr) {
+      m_interface->emitSignal("SettingChanged", g_variant_new("(ssv)", kAppearance, "accent-color", value));
+    }
   }
 
   void Settings::handle(const std::string& method, GVariant* parameters, GDBusMethodInvocation* invocation) {
